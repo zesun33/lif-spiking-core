@@ -2,32 +2,42 @@
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import FallingEdge, Timer
+from cocotb.triggers import FallingEdge
 from pyuvm import (
     uvm_env,
     uvm_test,
+    uvm_sequence,
     uvm_sequencer,
     uvm_root,
-    ConfigDB
 )
-try:
-    from hw_verification.vip.lif import (
-        LifTileDriver,
-        LifTileMonitor,
-        LifTileScoreboard,
-        TileConfigSequence,
-        PoissonCRVSequence,
-        DirectedCornerCoverageSequence,
-    )
-except ImportError:
-    from tests.uvm.lif_driver import LifTileDriver
-    from tests.uvm.lif_monitor import LifTileMonitor
-    from tests.uvm.lif_scoreboard import LifTileScoreboard
-    from tests.uvm.lif_sequences import (
-        TileConfigSequence,
-        PoissonCRVSequence,
-        DirectedCornerCoverageSequence,
-    )
+from tests.golden_lif_model import GoldenLifTile
+from hw_verification.vip.lif import (
+    AxonSpikeSeqItem,
+    LifTileDriver,
+    LifTileMonitor,
+    LifTileScoreboard,
+    TileConfigSequence,
+    PoissonCRVSequence,
+    DirectedCornerCoverageSequence,
+)
+
+
+# A just-fired neuron immediately enters refractory. For this two-tick
+# configuration every count pair with spikes > refractory is impossible.
+REACHABLE = {(s, r) for s in (0, 1, 2, 4, 8) for r in (0, 1, 4, 8) if s <= r}
+
+
+class OutputPairs(uvm_sequence):
+    """Use disjoint sets of previous and current spikes. Each fires at threshold."""
+
+    async def body(self):
+        for spikes, refractory in sorted(REACHABLE):
+            current = (1 << spikes) - 1
+            previous = ((1 << refractory) - 1) ^ current
+            for mask in (previous, current, 0, 0):
+                item = AxonSpikeSeqItem(spike_vector=mask, timestep_tick=1)
+                await self.start_item(item)
+                await self.finish_item(item)
 
 
 class LifTileEnv(uvm_env):
@@ -42,6 +52,7 @@ class LifTileEnv(uvm_env):
 
     def connect_phase(self):
         super().connect_phase()
+        self.scoreboard.reference = GoldenLifTile()
         self.driver.seq_item_port.connect(self.seqr.seq_item_export)
         self.monitor.ap.connect(self.scoreboard.fifo_mon.analysis_export)
 
@@ -78,9 +89,23 @@ class LifTileUvmTest(uvm_test):
         corner_seq = DirectedCornerCoverageSequence("corner_seq")
         await corner_seq.start(self.env.seqr)
 
+        # Start a known zero-state experiment through the public reset pin.
+        await FallingEdge(dut.clk)
+        dut.rst_n.value = 0
+        await FallingEdge(dut.clk)
+        dut.rst_n.value = 1
+        diagonal = [[100 if r == c else 0 for c in range(8)] for r in range(8)]
+        await TileConfigSequence("diagonal", weight_matrix=diagonal).start(self.env.seqr)
+        await OutputPairs("reachable").start(self.env.seqr)
+
         # Allow pipeline to drain and final spikes to be captured
         for _ in range(12):
             await FallingEdge(dut.clk)
+        observed = self.env.scoreboard.output_pairs
+        missing = REACHABLE - observed
+        assert not missing, f"missing firing/refractory bins {missing}"
+        assert all(s <= r for s, r in observed), "firing count exceeds refractory count"
+        self.logger.info("Observed all %d reachable output pairs", len(REACHABLE))
 
         self.drop_objection()
 

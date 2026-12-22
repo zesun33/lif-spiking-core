@@ -1,0 +1,7 @@
+design,workload,area_um2,cells,dff,setup_ns,hold_ns,constant_outputs,emitted,delivered,correct,completion_cycles,events_per_cycle,mean_latency,max_latency,peak_masks,tick_stalls,observed_io_toggles
+historical,paced,16208.178,9599,1136,4.4243,0.0871,37,128,128,True,313,0.40895,5.5,9,1,0,576
+historical,burst,16208.178,9599,1136,4.4243,0.0871,37,128,34,False,,,,,1,0,326
+blocking,paced,16132.368,9582,1132,4.6456,0.0871,37,128,128,True,313,0.40895,5.5,9,1,192,576
+blocking,burst,16132.368,9582,1132,4.6456,0.0871,37,128,128,True,314,0.40764,8.40625,41,1,221,576
+buffered,paced,16196.474,9485,1165,4.9106,0.0871,37,128,128,True,313,0.40895,5.5,9,1,0,576
+buffered,burst,16196.474,9485,1165,4.9106,0.0871,37,128,128,True,195,0.65641,33.625,54,4,74,486

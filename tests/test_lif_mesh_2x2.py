@@ -22,6 +22,8 @@ async def reset_mesh_soc(dut):
 
     dut.rst_n.value = 0
     dut.timestep_tick.value = 0
+    dut.inject_valid.value = 0
+    dut.inject_packet.value = 0
     dut.cfg_node_sel.value = 0
     dut.cfg_we.value = 0
     dut.cfg_addr.value = 0
@@ -46,7 +48,7 @@ async def test_mesh_config_programming_and_readback(dut):
 
     expected = {}
     for node in range(4):
-        for addr in range(16): # Sample first 16 synapses per tile
+        for addr in range(64):
             val = ((node + 1) * 15 + addr * 3) % 120 - 40
             expected[(node, addr)] = val
 
@@ -61,7 +63,7 @@ async def test_mesh_config_programming_and_readback(dut):
 
     # Readback verification
     for node in range(4):
-        for addr in range(16):
+        for addr in range(64):
             dut.cfg_node_sel.value = node
             dut.cfg_addr.value = addr
             await FallingEdge(dut.clk)

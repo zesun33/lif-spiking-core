@@ -30,7 +30,7 @@ class GoldenLifTile:
 
         # State storage
         self.weights = [[0 for _ in range(8)] for _ in range(8)]
-        self.v_mem = [v_rest for _ in range(8)]
+        self.v_mem = [0 for _ in range(8)]
         self.refrac_cnt = [0 for _ in range(8)]
         self.spike_out = [0 for _ in range(8)]
 
@@ -45,7 +45,7 @@ class GoldenLifTile:
             for c in range(8):
                 self.weights[r][c] = 0
         for n in range(8):
-            self.v_mem[n] = self.v_rest
+            self.v_mem[n] = 0
             self.refrac_cnt[n] = 0
             self.spike_out[n] = 0
         for c in range(8):

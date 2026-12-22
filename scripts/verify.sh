@@ -57,12 +57,17 @@ run_gate_1() {
 run_gate_2() {
   echo "--- Gate 2: Verilog Syntax & Elaboration Check ---"
   if command -v podman >/dev/null 2>&1; then
-    podman run --rm -v "${ROOT_DIR}/..:/workspace:Z" -w /workspace/lif-spiking-core localhost/zesun33/verilog bash -c '
+    (
+      staging=$(mktemp -d)
+      trap 'rm -rf -- "$staging"' EXIT
+      cp -R rtl "$staging/"
+      podman run --rm --pull=never --network=none -v "$staging:/check:Z" -w /check ghcr.io/zesun33/verilog:v0.2.0 bash -ec '
 iverilog -g2012 -t null rtl/lif_neuron.v
 iverilog -g2012 -t null rtl/lif_neuron.v rtl/lif_tile_8x8.v
 iverilog -g2012 -t null rtl/lif_router_2d.v
 iverilog -g2012 -t null rtl/lif_neuron.v rtl/lif_tile_8x8.v rtl/lif_router_2d.v rtl/lif_mesh_node_2d.v rtl/lif_mesh_2x2.v
-' || fail 2 "Icarus Verilog elaboration failed on RTL sources"
+'
+    ) || fail 2 "Icarus Verilog elaboration failed on RTL sources"
   elif command -v iverilog >/dev/null 2>&1; then
     iverilog -g2012 -t null rtl/lif_neuron.v || fail 2 "iverilog failed"
     iverilog -g2012 -t null rtl/lif_neuron.v rtl/lif_tile_8x8.v || fail 2 "iverilog failed"
@@ -74,56 +79,15 @@ iverilog -g2012 -t null rtl/lif_neuron.v rtl/lif_tile_8x8.v rtl/lif_router_2d.v 
   pass 2 "Verilog syntax and hierarchy elaboration cleanly validated"
 }
 
-run_gate_3() {
-  echo "--- Gate 3: Unit Cocotb Regressions ---"
-  if [ "${QUICK}" = "1" ]; then
-    echo "[SKIP] Gate 3: Unit cocotb regressions (--quick)"
+simulate() {
+  if [[ "$QUICK" == 1 ]]; then
+    echo "[SKIP] Requested simulation gate(s) $1 (--quick)"
     return 0
   fi
-  if command -v podman >/dev/null 2>&1; then
-    podman run --rm -v "${ROOT_DIR}/..:/workspace:Z" -w /workspace/lif-spiking-core localhost/zesun33/verilog bash -c '
-cat << "EOF_N" > .Makefile.neuron
-SIM ?= icarus
-TOPLEVEL_LANG ?= verilog
-VERILOG_SOURCES ?= rtl/lif_neuron.v
-TOPLEVEL ?= lif_neuron
-MODULE ?= tests.test_lif_neuron
-include $(shell cocotb-config --makefiles)/Makefile.sim
-EOF_N
-make -f .Makefile.neuron clean >/dev/null 2>&1
-make -f .Makefile.neuron > /tmp/neuron_sim.log 2>&1 || { cat /tmp/neuron_sim.log; rm -f .Makefile.neuron; exit 1; }
-rm -f .Makefile.neuron
-' || fail 3 "Neuron unit cocotb simulation failed"
-  else
-    fail 3 "podman required to execute this cocotb regression"
-  fi
-  pass 3 "Unit Cocotb testbenches passed (leaky decay, subtractive reset, refractory)"
-}
-
-run_gate_4() {
-  echo "--- Gate 4: PyUVM System Verification & Functional Coverage ---"
-  if [ "${QUICK}" = "1" ]; then
-    echo "[SKIP] Gate 4: PyUVM verification (--quick)"
-    return 0
-  fi
-  if command -v podman >/dev/null 2>&1; then
-    podman run --rm -v "${ROOT_DIR}/..:/workspace:Z" -w /workspace/lif-spiking-core localhost/zesun33/verilog bash -c '
-cat << "EOF_U" > .Makefile.uvm
-SIM ?= icarus
-TOPLEVEL_LANG ?= verilog
-VERILOG_SOURCES ?= rtl/lif_neuron.v rtl/lif_tile_8x8.v
-TOPLEVEL ?= lif_tile_8x8
-MODULE ?= tests.uvm.test_lif_tile_uvm
-include $(shell cocotb-config --makefiles)/Makefile.sim
-EOF_U
-make -f .Makefile.uvm clean >/dev/null 2>&1
-make -f .Makefile.uvm > /tmp/tile_uvm.log 2>&1 || { cat /tmp/tile_uvm.log; rm -f .Makefile.uvm; exit 1; }
-rm -f .Makefile.uvm
-' || fail 4 "Tile PyUVM simulation failed"
-  else
-    fail 4 "podman required to execute this PyUVM regression"
-  fi
-  pass 4 "PyUVM tile simulation completed; inspect its report for per-bin coverage"
+  local vip="${HW_VERIFICATION_ROOT:-$ROOT_DIR/../hw-verification-suite}"
+  [[ -f "$vip/scripts/run-profile.sh" ]] || fail "$1" "Set HW_VERIFICATION_ROOT to hw-verification-suite"
+  bash "$vip/scripts/run-profile.sh" lif "$ROOT_DIR" "$1" || fail "$1" "simulation or scoreboard failed"
+  pass "$1" "All requested simulation suites ran and passed"
 }
 
 run_gate_5() {
@@ -142,7 +106,7 @@ run_gate_5() {
       fail 5 "Artifact $f is suspiciously small ($SZ bytes)"
     fi
   done
-  pass 5 "Nangate45 netlist/DEF artifacts present and above minimum size; timing/DRC/LVS not rerun (.gate.v & .routed.def)"
+  pass 5 "Historical Nangate45 artifacts present. No current physical validation in this gate."
 }
 
 run_gate_6() {
@@ -156,15 +120,14 @@ run_gate_6() {
 case "${GATE}" in
   1) run_gate_1 ;;
   2) run_gate_2 ;;
-  3) run_gate_3 ;;
-  4) run_gate_4 ;;
+  3) simulate 3 ;;
+  4) simulate 4 ;;
   5) run_gate_5 ;;
   6) run_gate_6 ;;
   "")
     run_gate_1
     run_gate_2
-    run_gate_3
-    run_gate_4
+    simulate all
     run_gate_5
     run_gate_6
     echo ""

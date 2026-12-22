@@ -1,25 +1,44 @@
-# lif-spiking-core: Detailed Architectural Specification
+# Event delivery and timestep contract
 
-## 1. Mathematical Model
-The membrane dynamics follow the discrete-time Leaky Integrate-and-Fire equation:
-$$V[t] = \beta \cdot V[t-1] + \sum_{i} w_i \cdot s_i[t] - S_{\text{out}}[t-1] \cdot V_{\text{reset}}$$
+## Start with one simultaneous arrival
 
-Where:
-- $V[t]$ is the membrane potential.
-- $\beta \in (0, 1)$ is the decay factor (modeled as $1 - 2^{-\text{LEAK\_SHIFT}}$ for zero-DSP area).
-- $w_i$ is the synaptic weight for input channel $i$.
-- $s_i[t] \in \{0, 1\}$ is the binary input spike.
-- $S_{\text{out}}[t] = \Theta(V[t] - V_{\text{th}})$ is the Heaviside step output spike.
+A neuron emits an event. The router accepts its packet just as a second neuron fires. If the sender only merges the incoming mask, its previous bit survives and produces a duplicate. Clearing the accepted bit and then merging fixes that example. Now let the **same** neuron fire twice before the first packet can leave. An already set bit cannot count both events.
 
-## 2. Pinout & Interface
-| Signal | Direction | Width | Description |
-| :--- | :---: | :---: | :--- |
-| `clk` | In | 1 | Master clock |
-| `rst_n` | In | 1 | Active-low asynchronous reset |
-| `spike_in_valid` | In | 1 | Strobe indicating input synaptic spikes are valid |
-| `synaptic_weight` | In | 16 | Signed fixed-point synaptic input current |
-| `v_threshold` | In | 16 | Signed firing threshold voltage |
-| `v_reset` | In | 16 | Reset potential voltage |
-| `spike_out` | Out | 1 | Single-cycle event spike pulse |
-| `v_mem_out` | Out | 16 | Current membrane potential monitor |
-| `in_refractory` | Out | 1 | Status flag: neuron currently in refractory dead-time |
+The [packet regression](tests/packet_regression_tb.sv) drives both examples through the node configuration and packet ports. Its clocks and directed inputs remain identical for the baseline and four-entry designs. See [verification results](VERIFICATION.md) and the [architecture comparison](results/node-comparison/README.md).
+
+## Node
+
+The default node at (0,0) contains eight neurons, 64 signed INT8 weights in registers, a firing-mask FIFO and a five-port router. The supported network packet is 16 bits. The default membrane width is 16. A rising edge transfers a packet when both `valid` and `ready` are high, outside active-low asynchronous reset. A stalled producer holds its valid and payload. Reset cancels all pending work, drops outstanding offers and clears the weight matrix.
+
+| Field | Bits | Meaning |
+|---|---|---|
+| Marker | 15 | One for a valid packet. The external handshake still controls transfer. |
+| Destination | 14…12, 11…9 | X, Y |
+| Target axon | 8…6 | Receiving weight row |
+| Source | 5…3, 2…0 | X, Y |
+
+The route for neuron `i` occupies nine bits starting at `9*i` in the routing table. Store destination X, destination Y and axon in descending order within that entry. Hold the table and neuron parameters constant from the first accepted input until drain. At node level `cfg_we` writes the register selected by row `cfg_addr[5:3]` and column `cfg_addr[2:0]`. The registered readback and a simultaneous synaptic lookup see the previous weight.
+
+**Admission.** Treat `timestep_tick` as a valid request, held until `timestep_ready` is high on an edge. Each such edge advances one algorithmic timestep. A high level across two accepting edges requests two steps. The plain neuron and tile modules retain their one-update-per-high-edge interfaces. A standalone node may still receive synaptic traffic while the next tick waits. Its producer must preserve the intended relation between input transfers and accepted ticks.
+
+**Capacity.** Each accepted tick reserves one available FIFO entry for its firing mask. The tile registers the tick and weighted input at edge N. The neuron registers its response at N+1. At N+2 the packetizer sees that response. A zero mask releases the reservation. A nonzero mask commits one entry with up to eight events. Both uncommitted stages count toward capacity. The default `MASK_DEPTH=4` permits up to four such outstanding masks, including reservations. `MASK_DEPTH=1` is the blocking comparison. A full queue stalls additional requests. No new admission uses space freed on the same edge.
+
+**Serialization.** Drain masks oldest first, then ascending neuron index within a mask. Clear a bit only when the local router input accepts it. Keep each mask distinct even if multiple neurons map to the same destination. Equal packet values preserve multiplicity. The packet carries neither a source neuron ID nor a timestep tag.
+
+**Router.** Five four-entry input FIFOs use X-then-Y routing. Each output starts its round-robin search at the last stalled grant or the successor of the last successful transfer. A stalled head requests exactly one output and cannot be popped by another. Backpressure may last indefinitely. The tests measure fairness in successful output transfers. A FIFO at capacity waits one extra cycle even when popping. Node `idle` covers all router FIFOs, both timestep stages, queued firing masks and the last in-flight synaptic input. It describes prior work and can be high on an edge accepting new work.
+
+## Mesh
+
+Four nodes form a 2×2 mesh. Node indices 0, 1, 2 and 3 map to (0,0), (1,0), (0,1) and (1,1). Connect the new inputs explicitly. Tie `inject_valid` and `inject_packet` to zero when unused.
+
+1. **Configure.** An asserted `cfg_we` transfers on an edge with `cfg_ready`. Keep the selected node, address and data stable while awaiting acceptance. Set route tables only when the network is idle.
+2. **Inject.** `inject_valid`, `inject_ready` and `inject_packet` feed the unused north input of node (0,0). Configuration requests take priority, then timestep requests, then injection. To include a packet in a timestep, transfer it before requesting that step.
+3. **Advance.** The shared tick is accepted when `timestep_tick && timestep_ready`. A pending request holds off new ingress while earlier events drain. Every node advances on the same edge. During this step, no additional external transaction can enter. Deliveries generated by the step update their receiving tiles before the next step can start.
+4. **Complete.** `timestep_done` pulses for one cycle when all nodes are idle after an accepted tick. New work can transfer on the next edge after completion. An offered next tick may remain asserted while waiting. A continuously asserted higher-priority source can delay injection indefinitely.
+5. **Reject invalid destinations.** A bad marker or off-grid destination on an eligible injection, an off-grid route anywhere in the four tables when a tick is requested, or an unexpected perimeter output sets sticky `protocol_error`. No invalid request is acknowledged. Reset and reconfigure to recover. Source coordinates are metadata.
+
+## Numerical behavior
+
+A valid synaptic input sums selected signed rows by column. An 11-bit sum covers −1024 through +1016. Each neuron processes the registered column current one clock later. On an accepted tick the neuron subtracts the arithmetic right shift of the prior membrane by three when above `v_rest`. It then integrates valid input unless refractory. A tick with integrated value at or above threshold fires, subtracts the threshold once and starts two refractory ticks. Every update clamps to the rest floor and signed maximum. Reset sets membrane state to zero.
+
+The reference workloads use `v_rest=0` and positive thresholds. Different orders of signed events can lead to different clamp results. The mesh test uses independently predicted counts and replays the actual destination delivery order in the software model. This validates the observed run. It does not establish order-independent numerical results or a universal bound on drain time.

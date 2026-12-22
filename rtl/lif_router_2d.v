@@ -67,7 +67,8 @@ module lif_router_2d #(
 
     output reg                              west_out_valid,
     output reg  [PACKET_WIDTH-1:0]          west_out_packet,
-    input  wire                             west_out_ready
+    input  wire                             west_out_ready,
+    output wire                             idle
 );
 
     // =========================================================================
@@ -125,26 +126,32 @@ module lif_router_2d #(
     wire                    fifo_empty [0:4];
     wire                    fifo_full  [0:4];
     reg                     fifo_pop   [0:4];
+    // A stalled output still owns a nonempty FIFO head.
+    assign idle = fifo_empty[0] && fifo_empty[1] && fifo_empty[2] &&
+                  fifo_empty[3] && fifo_empty[4];
+
+    localparam PTR_WIDTH = FIFO_DEPTH > 1 ? $clog2(FIFO_DEPTH) : 1;
+    localparam COUNT_WIDTH = $clog2(FIFO_DEPTH+1);
 
     genvar p;
     generate
         for (p = 0; p < 5; p = p + 1) begin : gen_input_fifos
             reg [PACKET_WIDTH-1:0] mem [0:FIFO_DEPTH-1];
-            reg [1:0] wptr;
-            reg [1:0] rptr;
-            reg [2:0] count;
+            reg [PTR_WIDTH-1:0] wptr;
+            reg [PTR_WIDTH-1:0] rptr;
+            reg [COUNT_WIDTH-1:0] count;
 
-            assign fifo_empty[p] = (count == 3'd0);
-            assign fifo_full[p]  = (count == FIFO_DEPTH[2:0]);
-            assign in_ready[p]   = !fifo_full[p];
+            assign fifo_empty[p] = (count == 0);
+            assign fifo_full[p]  = (count == FIFO_DEPTH);
+            assign in_ready[p]   = rst_n && !fifo_full[p];
             assign fifo_rdata[p] = mem[rptr];
 
             integer i;
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
-                    wptr  <= 2'd0;
-                    rptr  <= 2'd0;
-                    count <= 3'd0;
+                    wptr  <= 0;
+                    rptr  <= 0;
+                    count <= 0;
                     for (i = 0; i < FIFO_DEPTH; i = i + 1) begin
                         mem[i] <= {PACKET_WIDTH{1'b0}};
                     end
@@ -152,18 +159,18 @@ module lif_router_2d #(
                     // Write transaction
                     if (in_valid[p] && in_ready[p]) begin
                         mem[wptr] <= in_packet[p];
-                        wptr <= (wptr == FIFO_DEPTH-1) ? 2'd0 : wptr + 2'd1;
+                        wptr <= (wptr == FIFO_DEPTH-1) ? 0 : wptr + 1'b1;
                     end
 
                     // Read transaction
                     if (fifo_pop[p] && !fifo_empty[p]) begin
-                        rptr <= (rptr == FIFO_DEPTH-1) ? 2'd0 : rptr + 2'd1;
+                        rptr <= (rptr == FIFO_DEPTH-1) ? 0 : rptr + 1'b1;
                     end
 
                     // Count update
                     case ({in_valid[p] && in_ready[p], fifo_pop[p] && !fifo_empty[p]})
-                        2'b10: count <= count + 3'd1;
-                        2'b01: count <= count - 3'd1;
+                        2'b10: count <= count + 1'b1;
+                        2'b01: count <= count - 1'b1;
                         default: count <= count;
                     endcase
                 end
@@ -214,6 +221,8 @@ module lif_router_2d #(
     integer ep, ip;
     always @(*) begin
         // Default assignments
+        cand_src = 0;
+        cand_sum = 0;
         for (ep = 0; ep < 5; ep = ep + 1) begin
             has_grant[ep]   = 1'b0;
             granted_src[ep] = 3'd0;
@@ -263,8 +272,14 @@ module lif_router_2d #(
             end
         end else begin
             for (e_idx = 0; e_idx < 5; e_idx = e_idx + 1) begin
-                if (has_grant[e_idx] && out_ready[e_idx]) begin
-                    rr_priority[e_idx] <= (granted_src[e_idx] == 3'd4) ? 3'd0 : granted_src[e_idx] + 3'd1;
+                if (has_grant[e_idx]) begin
+                    // A head requests one output and cannot pop on a stall.
+                    // Give that same head first choice until it transfers,
+                    // even if a higher-priority competitor arrives meanwhile.
+                    if (!out_ready[e_idx])
+                        rr_priority[e_idx] <= granted_src[e_idx];
+                    else
+                        rr_priority[e_idx] <= (granted_src[e_idx] == 3'd4) ? 3'd0 : granted_src[e_idx] + 3'd1;
                 end
             end
         end

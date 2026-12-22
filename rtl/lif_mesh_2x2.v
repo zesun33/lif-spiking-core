@@ -52,8 +52,64 @@ module lif_mesh_2x2 #(
     output wire [7:0]                         node00_refractory,
     output wire [7:0]                         node10_refractory,
     output wire [7:0]                         node01_refractory,
-    output wire [7:0]                         node11_refractory
+    output wire [7:0]                         node11_refractory,
+
+    // External AER ingress through the free north port of (0,0).
+    input  wire                               inject_valid,
+    input  wire [PACKET_WIDTH-1:0]            inject_packet,
+    output wire                               inject_ready,
+    output wire                               cfg_ready,
+    output wire                               timestep_ready,
+    output wire                               timestep_done,
+    output reg                                protocol_error
 );
+
+    // Wait for all earlier ingress, tile stages, masks and FIFO heads. Freeze
+    // external ingress through the final update of the receiving neuron.
+    wire [3:0] node_idle, node_ready;
+    wire [7:0] perimeter_valid;
+    wire all_idle = &node_idle;
+    reg step_active;
+    wire ingress_ready;
+    wire inject_legal = inject_packet[15] && !(|inject_packet[14:13]) &&
+                        !(|inject_packet[11:10]);
+
+    function legal_routes;
+        input [71:0] routes;
+        integer n;
+        begin
+            legal_routes = 1'b1;
+            for (n=0; n<8; n=n+1)
+                if ((|routes[9*n+7 +: 2]) || (|routes[9*n+4 +: 2]))
+                    legal_routes = 1'b0;
+        end
+    endfunction
+
+    wire routes_legal = legal_routes(routing_table_00) && legal_routes(routing_table_10)
+                     && legal_routes(routing_table_01) && legal_routes(routing_table_11);
+    wire open_window = rst_n && !protocol_error && !step_active;
+    assign cfg_ready = open_window && all_idle;
+    assign timestep_ready = cfg_ready && !cfg_we && routes_legal && (&node_ready);
+    wire step_fire = timestep_tick && timestep_ready;
+    assign timestep_done = step_active && all_idle && !protocol_error;
+    wire injection_window = open_window && !cfg_we && !timestep_tick;
+    assign inject_ready = injection_window && ingress_ready && (!inject_valid || inject_legal);
+    wire bad_request = (injection_window && inject_valid && !inject_legal) ||
+                       (open_window && !cfg_we && timestep_tick && !routes_legal);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            step_active <= 1'b0;
+            protocol_error <= 1'b0;
+        end else begin
+            if (step_fire)
+                step_active <= 1'b1;
+            else if (timestep_done)
+                step_active <= 1'b0;
+            if (bad_request || (|perimeter_valid))
+                protocol_error <= 1'b1;
+        end
+    end
 
     // =========================================================================
     // 1. Configuration Readback Demux
@@ -123,8 +179,10 @@ module lif_mesh_2x2 #(
     ) u_node_00 (
         .clk                 (clk),
         .rst_n               (rst_n),
-        .timestep_tick       (timestep_tick),
-        .cfg_we              (cfg_we && (cfg_node_sel == 2'b00)),
+        .timestep_tick       (step_fire),
+        .timestep_ready      (node_ready[0]),
+        .idle                (node_idle[0]),
+        .cfg_we              (cfg_we && cfg_ready && (cfg_node_sel == 2'b00)),
         .cfg_addr            (cfg_addr),
         .cfg_wdata           (cfg_wdata),
         .cfg_rdata           (rdata_00),
@@ -135,10 +193,10 @@ module lif_mesh_2x2 #(
         .tile_refractory_bus (node00_refractory),
 
         // North: Perimeter Edge
-        .north_in_valid      (1'b0),
-        .north_in_packet     ({PACKET_WIDTH{1'b0}}),
-        .north_in_ready      (),
-        .north_out_valid     (),
+        .north_in_valid      (inject_valid && injection_window && inject_legal),
+        .north_in_packet     (inject_packet),
+        .north_in_ready      (ingress_ready),
+        .north_out_valid     (perimeter_valid[0]),
         .north_out_packet    (),
         .north_out_ready     (1'b1),
 
@@ -162,7 +220,7 @@ module lif_mesh_2x2 #(
         .west_in_valid       (1'b0),
         .west_in_packet      ({PACKET_WIDTH{1'b0}}),
         .west_in_ready       (),
-        .west_out_valid      (),
+        .west_out_valid      (perimeter_valid[1]),
         .west_out_packet     (),
         .west_out_ready      (1'b1)
     );
@@ -181,8 +239,10 @@ module lif_mesh_2x2 #(
     ) u_node_10 (
         .clk                 (clk),
         .rst_n               (rst_n),
-        .timestep_tick       (timestep_tick),
-        .cfg_we              (cfg_we && (cfg_node_sel == 2'b01)),
+        .timestep_tick       (step_fire),
+        .timestep_ready      (node_ready[1]),
+        .idle                (node_idle[1]),
+        .cfg_we              (cfg_we && cfg_ready && (cfg_node_sel == 2'b01)),
         .cfg_addr            (cfg_addr),
         .cfg_wdata           (cfg_wdata),
         .cfg_rdata           (rdata_10),
@@ -196,7 +256,7 @@ module lif_mesh_2x2 #(
         .north_in_valid      (1'b0),
         .north_in_packet     ({PACKET_WIDTH{1'b0}}),
         .north_in_ready      (),
-        .north_out_valid     (),
+        .north_out_valid     (perimeter_valid[2]),
         .north_out_packet    (),
         .north_out_ready     (1'b1),
 
@@ -212,7 +272,7 @@ module lif_mesh_2x2 #(
         .east_in_valid       (1'b0),
         .east_in_packet      ({PACKET_WIDTH{1'b0}}),
         .east_in_ready       (),
-        .east_out_valid      (),
+        .east_out_valid      (perimeter_valid[3]),
         .east_out_packet     (),
         .east_out_ready      (1'b1),
 
@@ -239,8 +299,10 @@ module lif_mesh_2x2 #(
     ) u_node_01 (
         .clk                 (clk),
         .rst_n               (rst_n),
-        .timestep_tick       (timestep_tick),
-        .cfg_we              (cfg_we && (cfg_node_sel == 2'b10)),
+        .timestep_tick       (step_fire),
+        .timestep_ready      (node_ready[2]),
+        .idle                (node_idle[2]),
+        .cfg_we              (cfg_we && cfg_ready && (cfg_node_sel == 2'b10)),
         .cfg_addr            (cfg_addr),
         .cfg_wdata           (cfg_wdata),
         .cfg_rdata           (rdata_01),
@@ -262,7 +324,7 @@ module lif_mesh_2x2 #(
         .south_in_valid      (1'b0),
         .south_in_packet     ({PACKET_WIDTH{1'b0}}),
         .south_in_ready      (),
-        .south_out_valid     (),
+        .south_out_valid     (perimeter_valid[4]),
         .south_out_packet    (),
         .south_out_ready     (1'b1),
 
@@ -278,7 +340,7 @@ module lif_mesh_2x2 #(
         .west_in_valid       (1'b0),
         .west_in_packet      ({PACKET_WIDTH{1'b0}}),
         .west_in_ready       (),
-        .west_out_valid      (),
+        .west_out_valid      (perimeter_valid[5]),
         .west_out_packet     (),
         .west_out_ready      (1'b1)
     );
@@ -297,8 +359,10 @@ module lif_mesh_2x2 #(
     ) u_node_11 (
         .clk                 (clk),
         .rst_n               (rst_n),
-        .timestep_tick       (timestep_tick),
-        .cfg_we              (cfg_we && (cfg_node_sel == 2'b11)),
+        .timestep_tick       (step_fire),
+        .timestep_ready      (node_ready[3]),
+        .idle                (node_idle[3]),
+        .cfg_we              (cfg_we && cfg_ready && (cfg_node_sel == 2'b11)),
         .cfg_addr            (cfg_addr),
         .cfg_wdata           (cfg_wdata),
         .cfg_rdata           (rdata_11),
@@ -320,7 +384,7 @@ module lif_mesh_2x2 #(
         .south_in_valid      (1'b0),
         .south_in_packet     ({PACKET_WIDTH{1'b0}}),
         .south_in_ready      (),
-        .south_out_valid     (),
+        .south_out_valid     (perimeter_valid[6]),
         .south_out_packet    (),
         .south_out_ready     (1'b1),
 
@@ -328,7 +392,7 @@ module lif_mesh_2x2 #(
         .east_in_valid       (1'b0),
         .east_in_packet      ({PACKET_WIDTH{1'b0}}),
         .east_in_ready       (),
-        .east_out_valid      (),
+        .east_out_valid      (perimeter_valid[7]),
         .east_out_packet     (),
         .east_out_ready      (1'b1),
 

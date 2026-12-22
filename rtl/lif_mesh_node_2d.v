@@ -13,15 +13,16 @@ module lif_mesh_node_2d #(
     parameter AXON_WIDTH   = 3,
     parameter PACKET_WIDTH = 16,
     parameter WEIGHT_WIDTH = 8,
-    parameter MEM_WIDTH    = 16
+    parameter MEM_WIDTH    = 16,
+    parameter integer MASK_DEPTH = 4
 )(
     input  wire                             clk,
     input  wire                             rst_n,
 
-    // Algorithmic Timestep Synchronization
+    // Hold timestep_tick until a rising edge with timestep_ready.
     input  wire                             timestep_tick,
 
-    // SRAM Synaptic Configuration Port
+    // Synaptic register configuration port
     input  wire                             cfg_we,
     input  wire [5:0]                       cfg_addr,
     input  wire signed [WEIGHT_WIDTH-1:0]   cfg_wdata,
@@ -70,12 +71,15 @@ module lif_mesh_node_2d #(
     output wire                             west_in_ready,
     output wire                             west_out_valid,
     output wire [PACKET_WIDTH-1:0]          west_out_packet,
-    input  wire                             west_out_ready
+    input  wire                             west_out_ready,
+    output wire                             timestep_ready,
+    output wire                             idle
 );
 
     // =========================================================================
     // 1. Internal Interconnect Signals
     // =========================================================================
+    wire                    router_idle;
     wire                    router_local_in_valid;
     wire [PACKET_WIDTH-1:0] router_local_in_packet;
     wire                    router_local_in_ready;
@@ -104,6 +108,7 @@ module lif_mesh_node_2d #(
         .clk              (clk),
         .rst_n            (rst_n),
 
+        .idle             (router_idle),
         .local_in_valid   (router_local_in_valid),
         .local_in_packet  (router_local_in_packet),
         .local_in_ready   (router_local_in_ready),
@@ -145,33 +150,58 @@ module lif_mesh_node_2d #(
     // 3. Egress AER Packetizer (Neuron Spikes -> Router Local In)
     // Serializes up to 8 parallel neuron spikes into AER packets
     // =========================================================================
-    reg [7:0] pending_spikes;
-    reg [2:0] serialize_idx;
-    reg       tx_active;
+    // A credit is reserved when the tile accepts a timestep. The tile
+    // registers inputs, then registers the firing mask one clock later.
+    // Count both pipeline stages until the mask reaches this FIFO. A tick
+    // with no firing consumes no storage after that point.
+    localparam INDEX_W = (MASK_DEPTH > 1) ? $clog2(MASK_DEPTH) : 1;
+    localparam COUNT_W = $clog2(MASK_DEPTH+1);
+    reg [7:0] mask_fifo [0:MASK_DEPTH-1];
+    reg [INDEX_W-1:0] rd_idx, wr_idx;
+    reg [COUNT_W-1:0] mask_count;
+    reg [1:0] tick_pipe;
+    reg input_in_pipe;
+    wire [COUNT_W+1:0] reserved = {2'b0,mask_count} + tick_pipe[0] + tick_pipe[1];
+    assign timestep_ready = rst_n && reserved < MASK_DEPTH;
+    wire take_tick = timestep_tick && timestep_ready;
+    assign idle = router_idle && !input_in_pipe && reserved == 0;
+
+    wire push_mask = tick_pipe[1] && (|raw_neuron_spikes);
+    wire [7:0] head = mask_fifo[rd_idx];
+    // Serve the lowest remaining bit. A pending offer never changes until
+    // accepted. Routing tables are configuration, held fixed while active.
+    wire [2:0] serialize_idx = head[0] ? 3'd0 : head[1] ? 3'd1 :
+                               head[2] ? 3'd2 : head[3] ? 3'd3 :
+                               head[4] ? 3'd4 : head[5] ? 3'd5 :
+                               head[6] ? 3'd6 : 3'd7;
+    wire [7:0] remaining = head & (head - 8'd1);
+    wire accept_packet = router_local_in_valid && router_local_in_ready;
+    wire pop_mask = accept_packet && (remaining == 0);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            pending_spikes <= 8'd0;
-            serialize_idx  <= 3'd0;
-            tx_active      <= 1'b0;
+            rd_idx <= 0;
+            wr_idx <= 0;
+            mask_count <= 0;
+            tick_pipe <= 0;
+            input_in_pipe <= 0;
         end else begin
-            if (raw_neuron_spikes != 8'd0) begin
-                pending_spikes <= pending_spikes | raw_neuron_spikes;
-                tx_active      <= 1'b1;
-            end else if (tx_active && router_local_in_ready && pending_spikes[serialize_idx]) begin
-                pending_spikes[serialize_idx] <= 1'b0;
-                if (pending_spikes == (8'd1 << serialize_idx)) begin
-                    tx_active <= 1'b0;
-                end
+            tick_pipe <= {tick_pipe[0], take_tick};
+            input_in_pipe <= tile_spike_in_valid;
+            if (push_mask) begin
+                mask_fifo[wr_idx] <= raw_neuron_spikes;
+                wr_idx <= (wr_idx == MASK_DEPTH-1) ? 0 : wr_idx + 1'b1;
             end
+            if (pop_mask)
+                rd_idx <= (rd_idx == MASK_DEPTH-1) ? 0 : rd_idx + 1'b1;
+            else if (accept_packet)
+                mask_fifo[rd_idx] <= remaining;
 
-            if (tx_active) begin
-                if (serialize_idx == 3'd7) begin
-                    serialize_idx <= 3'd0;
-                end else begin
-                    serialize_idx <= serialize_idx + 3'd1;
-                end
-            end
+            case ({push_mask, pop_mask})
+                2'b10: mask_count <= mask_count + 1'b1;
+                2'b01: mask_count <= mask_count - 1'b1;
+                default: mask_count <= mask_count;
+            endcase
         end
     end
 
@@ -181,7 +211,7 @@ module lif_mesh_node_2d #(
     wire [2:0] target_dst_y = route_entry[5:3];
     wire [2:0] target_axon  = route_entry[2:0];
 
-    assign router_local_in_valid = tx_active && pending_spikes[serialize_idx];
+    assign router_local_in_valid = mask_count != 0;
     assign router_local_in_packet = {
         1'b1,
         target_dst_x,
@@ -214,7 +244,7 @@ module lif_mesh_node_2d #(
     ) u_tile (
         .clk               (clk),
         .rst_n             (rst_n),
-        .timestep_tick     (timestep_tick),
+        .timestep_tick     (take_tick),
         .spike_in_valid    (tile_spike_in_valid),
         .axon_spikes_in    (tile_axon_spikes_in),
         .cfg_we            (cfg_we),

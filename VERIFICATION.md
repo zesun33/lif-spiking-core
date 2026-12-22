@@ -1,4 +1,29 @@
-# Recorded Verification Report: LIF 8x8 Neuromorphic Core Tile
+# Verification of the buffered node and mesh
+
+The recorded run used Icarus Verilog 12.0, cocotb 2.1.0, seed 294 and the pinned shared verification profile. Run `./scripts/verify.sh` to repeat it. A fresh simulation directory and XML file are required for every module. Missing, skipped, empty and failed results fail the suite.
+
+| Suite | Result | What it checks |
+|---|---:|---|
+| Original neuron, tile, router and mesh tests | 4 + 8 + 5 + 5 passed | Arithmetic, recovery, configuration, basic links and tile pipeline |
+| Shared PyUVM tile environment | 1 passed | 752 monitored cycles, 436 firing events, zero golden mismatches |
+| [Mesh contract](tests/test_mesh_contract.py) | 4 passed | External injection, 32-event fan-in, signed workloads, configuration, invalid requests and reset |
+| [Router flow](tests/test_router_flow.py) | 2 passed | Late contenders during a stall and 160 packets per seed at an interior router with all five ports |
+| [Fixed timing](tests/packet_regression_tb.sv) | 504 + 40 passed | Each ordered distinct pair at 2–10 clocks and each repeated neuron at 6–10 clocks |
+| [Node workloads](tests/node_load_tb.sv) | 4 passed | One and four masks, paced and burst workloads, occupancy, stable local offers and ordered deliveries |
+
+The first four rows total 29 cocotb tests. The remaining rows are separate Icarus testbenches. The [architecture comparison](results/node-comparison/README.md) additionally requires the historical RTL to fail its directed controls. Its placement and timing limits are described there.
+
+## Observability and negative controls
+
+The original mesh smoke tests include internal state deposits. The new mesh tests drive only public ports. Each node has its own [software model](tests/golden_lif_model.py). Predictions follow the delivered local packet order and independently determine the expected outgoing packet multiset. Duplicate, missing and corrupted packets fail the ledger. The tests compare every neuron's membrane, spike and refractory state, including during drain. Routing tables remain fixed while active.
+
+With four full firing masks aimed at (1,1), the mesh completed in 37 clocks after accepting the tick. The test bound is 256 clocks with valid destinations, no new external inputs during the step and local sinks ready. It is a regression limit for that workload. Randomized router stalls use seeds 73, 294 and 911, fill every input queue and exercise simultaneous enqueue/dequeue and wraparound. The checker bounds wait in successful contested transfers. Permanent receiver stalls preclude a general latency bound.
+
+The shared scoreboard uses the actual tile inputs and settled post-edge outputs. A temporary one-count error in subtractive reset first failed on monitored cycle 69. All eight membranes read 164 where the model expected 163, although the spike and refractory masks still matched. Run [the negative control](scripts/check_mutation.sh) to require this failure on a disposable copy. The shared package also has explicit negative tests for missing, duplicated, stalled and numerically corrupted observations.
+
+The updated PyUVM sequence resets the tile, programs a threshold-valued diagonal matrix and fires distinct groups on adjacent ticks. It exercises all 12 reachable pairs in the 20-bin firing/refractory cross, increasing the raw cross coverage from 25% to 60%. With the default two-tick refractory period, every firing neuron is already refractory in that post-edge sample. The other eight pairs require more firing than refractory neurons. This covers the selected bins only.
+
+## Historical tile report
 
 This document preserves recorded simulation outcomes and coverage values. It is not a fresh regression result or physical signoff certificate. Assertion examples below describe monitored properties; they do not establish formal proof coverage. See the README for implementation evidence limits.
 

@@ -2,19 +2,17 @@
 
 <!-- BEGIN GENERATED PROJECT GUIDE -->
 
-## Purpose and first steps
+## Spiking processor and mesh
 
-Verify a buffered spiking processor and a synchronized 2×2 mesh.
+Buffer simultaneous spikes and preserve event order under backpressure in a 2×2 mesh.
 
-**Who it is for:** RTL and neuromorphic-computing developers studying event-driven neuron tiles and routing.
+A packet ledger checks event delivery through stalls and reset. Regression tests cover 544 event-timing cases and 29 cocotb simulations.
 
-**First task:** Run the fixed and randomized regressions, then compare one and four masks.
+Four slots reduced burst completion from 314 to 195 clocks for 128 events. Mean latency after firing rose from 8.41 to 33.63 clocks.
 
-**What to expect:** An independent neuron model, packet ledger and a throughput versus latency comparison.
+[Throughput and latency results](results/node-comparison/README.md)
 
-**Current scope:** The four-mask FIFO passed 544 event-timing cases and the 32-spike mesh drained in 37 clocks. Node mapping uses pre-placement estimates.
-
-**Start here:** [Verification and negative controls](VERIFICATION.md).
+Run `./scripts/compare_nodes.sh` to compare one and four firing-mask slots under identical traffic.
 
 **Related projects:** [hw-verification-suite](https://github.com/zesun33/hw-verification-suite), [mcp-cocotb](https://github.com/zesun33/mcp-cocotb), [rust-systems-track](https://github.com/zesun33/personal-projects/tree/main/rust-systems-track).
 
